@@ -165,7 +165,15 @@ function focusLink(index) {
     return;
   }
   state.linkIndex = Math.max(0, Math.min(index, links.length - 1));
-  links[state.linkIndex].focus();
+  const link = links[state.linkIndex];
+  // A photo is centered so the whole picture shows; focus() alone would leave
+  // it cut off at the pane's edge. Text links keep focus()'s minimal scroll.
+  if (link.classList.contains("viewer-photo")) {
+    link.focus({ preventScroll: true });
+    link.scrollIntoView({ block: "center" });
+  } else {
+    link.focus();
+  }
 }
 
 function leaveViewerMode() {

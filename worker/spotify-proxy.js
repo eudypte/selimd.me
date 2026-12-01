@@ -1,47 +1,47 @@
-// Cloudflare Worker behind music.txt: Last.fm listening data as JSON with
-// permissive CORS. The API key is a secret (LASTFM_API_KEY) and never leaves
-// the worker; the user name is the LASTFM_USER var in wrangler.toml.
+// Cloudflare Worker behind music.txt: ListenBrainz listening data as JSON with
+// permissive CORS. ListenBrainz and MusicBrainz reads need no key; the user
+// name is the LISTENBRAINZ_USER var in wrangler.toml.
 //
-//   GET /                      recent scrobbles, newest first, the track
+//   GET /                      recent listens, newest first, the track
 //                              playing now marked nowPlaying
-//   GET /lastfm/weeks          every finished Last.fm week since the user
-//                              registered, newest first:
+//   GET /lastfm/weeks          every stored week, newest first:
 //                              [{from, to, albums?: [{name, artist, plays}]}]
-//                              (from/to in Unix seconds; albums = top 5, absent
-//                              until the cron has fetched that week)
-//   GET /lastfm/week/<date>    one week's top 5, by the UTC date it starts on
-//   GET /lastfm/mood           top 3 artist tags of the last 20 plays:
-//                              {of, tags: [{name, count}]}, count = plays
-//                              whose artist carries the tag
+//                              (from/to in Unix seconds; albums = top 5)
+//   GET /lastfm/week/<date>    one stored week's top 5, by the UTC date it
+//                              starts on
+//   GET /lastfm/mood           top 3 MusicBrainz genres of the last 20 plays'
+//                              artists: {of, tags: [{name, count}]}, count =
+//                              plays whose artist carries the genre
 //
-// The hourly cron (wrangler.toml) keeps KV key "lastfm-weeks" up to date: it
-// adds new weeks and fills in up to 40 missing ones per run, newest first,
-// so a long history catches up over a few hours.
+// The paths keep their old Last.fm names so the site needs no change. KV key
+// "lastfm-weeks" holds the history the Last.fm version stored (Sunday noon to
+// Sunday noon UTC weeks). ListenBrainz only serves the last finished week
+// (Monday to Monday UTC), so the hourly cron (wrangler.toml) adds that week
+// once it no longer overlaps a stored one, and refreshes it while
+// ListenBrainz recomputes it.
 //
-// Deploy: cd worker && npx wrangler deploy (after
-// `npx wrangler secret put LASTFM_API_KEY`). The name stays "spotify-proxy"
+// Deploy: cd worker && npx wrangler deploy. The name stays "spotify-proxy"
 // because the site fetches spotify-proxy.eudypte.workers.dev.
 
-const LASTFM_API = "https://ws.audioscrobbler.com/2.0/";
+const LISTENBRAINZ_API = "https://api.listenbrainz.org/1";
+const MUSICBRAINZ_API = "https://musicbrainz.org/ws/2";
+// MusicBrainz blocks clients without a descriptive User-Agent.
+const USER_AGENT = "selimd.me-music/1.0 ( https://www.selimd.me )";
 const WEEKS_KEY = "lastfm-weeks";
 const RECENT_TTL_MS = 60_000;
-const WEEKS_PER_RUN = 40; // stays under the free plan's 50 subrequests per run
+const RECENT_COUNT = 50;
 const TOP_ALBUMS = 5;
 const MOOD_TTL_MS = 30 * 60_000;
 const MOOD_PLAYS = 20;
-const ARTIST_TAGS_TTL_MS = 24 * 60 * 60_000;
-// Tags that say nothing about the music.
-const TAG_STOPLIST = new Set([
-  "seen live", "favorites", "favourite", "favourites", "love", "albums i own", "under 2000 listeners",
-]);
+const GENRES_TTL_S = 30 * 24 * 60 * 60;
+const MUSICBRAINZ_GAP_MS = 1100;
 
 // caches.default does nothing on *.workers.dev, so these live in the isolate.
-// ponytail: per-isolate memory, so each new isolate pays one Last.fm call;
-// move to the Cache API if the worker gets a custom domain.
-let recentCache = null; // { at, tracks, body }
+// ponytail: per-isolate memory, so each new isolate pays one ListenBrainz
+// call; move to the Cache API if the worker gets a custom domain.
+let recentCache = null; // { at, tracks, mbids, body }
 let moodCache = null; // { at, body }
-const artistTagsCache = new Map(); // lowercased artist -> { at, tags }
-const weekCache = new Map(); // date -> body; a finished week never changes
+const genresCache = new Map(); // artist MBID -> genres; KV keeps them longer
 
 export default {
   async fetch(request, env) {
@@ -62,10 +62,11 @@ export default {
       const week = pathname.match(/^\/lastfm\/week\/(\d{4}-\d{2}-\d{2})$/);
       if (week) {
         const body = await weekChart(env, week[1]);
-        return body === null ? notFound() : json(body, 31_536_000);
+        return body === null ? notFound() : json(body, 86_400);
       }
-    } catch {
-      return new Response("Last.fm unavailable", { status: 502, headers: corsHeaders() });
+    } catch (err) {
+      console.error(`${pathname}:`, err);
+      return new Response("ListenBrainz unavailable", { status: 502, headers: corsHeaders() });
     }
     return notFound();
   },
@@ -77,136 +78,143 @@ export default {
 
 async function recentTracks(env, now = Date.now()) {
   if (recentCache && now - recentCache.at < RECENT_TTL_MS) return recentCache;
-  const data = await lastfm(env, "user.getRecentTracks", { limit: "50" });
-  const tracks = [].concat(data.recenttracks?.track ?? []).map((t) => ({
-    name: t.name,
-    artists: [t.artist?.["#text"] ?? ""],
-    album: t.album?.["#text"] ?? "",
-    playedAt: t.date?.uts ? new Date(Number(t.date.uts) * 1000).toISOString() : null,
-    url: t.url,
-    nowPlaying: t["@attr"]?.nowplaying === "true",
-  }));
-  recentCache = { at: now, tracks, body: JSON.stringify(tracks) };
+  const user = encodeURIComponent(env.LISTENBRAINZ_USER);
+  const [playing, recent] = await Promise.all([
+    listenbrainz(`/user/${user}/playing-now`),
+    listenbrainz(`/user/${user}/listens?count=${RECENT_COUNT}`),
+  ]);
+  const listens = [
+    ...(playing?.payload?.listens ?? []).map((l) => ({ ...l, nowPlaying: true })),
+    ...(recent?.payload?.listens ?? []),
+  ];
+  const tracks = listens.map((l) => {
+    const m = l.track_metadata ?? {};
+    const info = m.additional_info ?? {};
+    const recording = m.mbid_mapping?.recording_mbid ?? info.recording_mbid;
+    return {
+      name: m.track_name ?? "",
+      artists: [m.artist_name ?? ""],
+      album: m.release_name ?? "",
+      playedAt: l.listened_at ? new Date(l.listened_at * 1000).toISOString() : null,
+      url: info.origin_url ?? (recording ? `https://musicbrainz.org/recording/${recording}` : null),
+      nowPlaying: l.nowPlaying === true,
+    };
+  });
+  // The main artist's MBID per track, for the mood; not served.
+  const mbids = listens.map((l) => {
+    const m = l.track_metadata ?? {};
+    return (m.mbid_mapping?.artist_mbids ?? m.additional_info?.artist_mbids ?? [])[0] ?? null;
+  });
+  recentCache = { at: now, tracks, mbids, body: JSON.stringify(tracks) };
   return recentCache;
 }
 
-// The mood is the artists' Last.fm tags, since most tracks have none: each
-// tag scores one point per recent play whose artist carries it.
+// The mood is the artists' MusicBrainz genres, since most recordings have
+// none: each genre scores one point per recent play whose artist carries it.
+// Plays without an artist MBID (not yet mapped by ListenBrainz) score nothing.
 async function mood(env, now = Date.now()) {
   if (moodCache && now - moodCache.at < MOOD_TTL_MS) return moodCache.body;
-  const plays = (await recentTracks(env, now)).tracks.slice(0, MOOD_PLAYS);
-  const artists = [...new Set(plays.map((t) => t.artists[0]).filter(Boolean))];
-  const names = new Set(artists.map((a) => a.toLowerCase().trim()));
-  const tagsOf = new Map();
-  await Promise.all(
-    artists.map(async (a) => tagsOf.set(a, (await artistTags(env, a, now)).filter((t) => !names.has(t)))),
-  );
+  const recent = await recentTracks(env, now);
+  const mbids = recent.mbids.slice(0, MOOD_PLAYS);
+  const genresOf = new Map();
+  let fetched = 0;
+  for (const mbid of new Set(mbids.filter(Boolean))) {
+    let genres = await knownGenres(env, mbid);
+    if (genres === null) {
+      // MusicBrainz allows one request per second.
+      if (fetched++) await new Promise((r) => setTimeout(r, MUSICBRAINZ_GAP_MS));
+      genres = await fetchGenres(env, mbid);
+    }
+    genresOf.set(mbid, genres);
+  }
   const score = new Map();
-  for (const t of plays) {
-    for (const tag of tagsOf.get(t.artists[0]) ?? []) score.set(tag, (score.get(tag) ?? 0) + 1);
+  for (const mbid of mbids) {
+    for (const g of genresOf.get(mbid) ?? []) score.set(g, (score.get(g) ?? 0) + 1);
   }
   const tags = [...score]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3)
     .map(([name, count]) => ({ name, count }));
-  moodCache = { at: now, body: JSON.stringify({ of: plays.length, tags }) };
+  moodCache = { at: now, body: JSON.stringify({ of: mbids.length, tags }) };
   return moodCache.body;
 }
 
-// An artist's top 5 tags with weight >= 10, lowercased, without decades,
-// years and the stoplist. A failed lookup counts as no tags and is retried
-// next time.
-async function artistTags(env, artist, now) {
-  const key = artist.toLowerCase().trim();
-  const hit = artistTagsCache.get(key);
-  if (hit && now - hit.at < ARTIST_TAGS_TTL_MS) return hit.tags;
-  let data;
-  try {
-    data = await lastfm(env, "artist.getTopTags", { artist, autocorrect: "1" });
-  } catch {
-    return [];
+// An artist's genres from memory or KV; null if not looked up yet.
+async function knownGenres(env, mbid) {
+  if (!genresCache.has(mbid)) {
+    const stored = await env.SPOTIFY_HISTORY.get(`mb-genres:${mbid}`);
+    if (stored === null) return null;
+    genresCache.set(mbid, JSON.parse(stored));
   }
-  const tags = [...new Set(
-    [].concat(data.toptags?.tag ?? [])
-      .filter((t) => Number(t.count) >= 10)
-      .slice(0, 5)
-      .map((t) => String(t.name ?? "").toLowerCase().trim())
-      .filter((t) => t && !/^(\d{2}|\d{4})s?$/.test(t) && !TAG_STOPLIST.has(t)),
-  )];
-  artistTagsCache.set(key, { at: now, tags });
-  return tags;
+  return genresCache.get(mbid);
 }
 
-// Only weeks in the stored list are served, so an arbitrary date can neither
-// spend the key nor grow the memory cache.
+// An artist's top 5 MusicBrainz genres by votes, lowercased, kept in memory
+// and KV. A failed lookup counts as no genres and is retried next time.
+async function fetchGenres(env, mbid) {
+  let data;
+  try {
+    const res = await fetch(`${MUSICBRAINZ_API}/artist/${encodeURIComponent(mbid)}?inc=genres&fmt=json`, {
+      headers: { "User-Agent": USER_AGENT },
+    });
+    if (!res.ok) throw new Error(`MusicBrainz artist ${mbid}: HTTP ${res.status}`);
+    data = await res.json();
+  } catch (err) {
+    console.error(err);
+    return [];
+  }
+  const genres = [...new Set(
+    [].concat(data.genres ?? [])
+      .filter((g) => Number(g.count) > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5)
+      .map((g) => String(g.name ?? "").toLowerCase().trim())
+      .filter(Boolean),
+  )];
+  genresCache.set(mbid, genres);
+  await env.SPOTIFY_HISTORY.put(`mb-genres:${mbid}`, JSON.stringify(genres), { expirationTtl: GENRES_TTL_S });
+  return genres;
+}
+
+// Only weeks in the stored list with albums are served.
 async function weekChart(env, date) {
   const weeks = JSON.parse((await env.SPOTIFY_HISTORY.get(WEEKS_KEY)) ?? "[]");
   const week = weeks.find((w) => weekId(w) === date);
-  if (!week) return null;
-  if (week.albums) return JSON.stringify(week);
-  if (!weekCache.has(date)) {
-    weekCache.set(date, JSON.stringify({ ...week, albums: await weekAlbums(env, week) }));
-  }
-  return weekCache.get(date);
+  return week?.albums ? JSON.stringify(week) : null;
 }
 
-async function syncWeeks(env, now = Date.now()) {
-  const list = await lastfm(env, "user.getWeeklyChartList");
-  // The chart list starts in 2005 for everyone; weeks that ended before the
-  // user registered have no plays, so they are never stored or fetched.
-  const info = await lastfm(env, "user.getInfo");
-  const registered = Number(info.user?.registered?.unixtime ?? 0);
+// Adds ListenBrainz's last finished week to the stored list, or refreshes it
+// if it is already there. A week overlapping a different stored one (the
+// first ListenBrainz week after the Last.fm history) is skipped, so no play
+// counts twice.
+// ponytail: only the latest week is available, so a week missed for its
+// whole 7 days (ListenBrainz stats down) stays missing; computing weeks from
+// /listens would allow backfill if that ever matters.
+async function syncWeeks(env) {
+  const user = encodeURIComponent(env.LISTENBRAINZ_USER);
+  const stats = await listenbrainz(`/stats/user/${user}/release-groups?range=week&count=${TOP_ALBUMS}`);
+  const p = stats?.payload;
+  if (!p?.from_ts || !p?.to_ts) return; // not computed yet
+  const albums = [].concat(p.release_groups ?? []).slice(0, TOP_ALBUMS).map((r) => ({
+    name: r.release_group_name ?? "",
+    artist: r.artist_name ?? "",
+    plays: Number(r.listen_count),
+  }));
+  if (albums.length === 0) return;
+  const week = { from: p.from_ts, to: p.to_ts, albums };
+
   const stored = JSON.parse((await env.SPOTIFY_HISTORY.get(WEEKS_KEY)) ?? "[]");
-  const known = new Map(stored.filter((w) => w.albums).map((w) => [w.from, w]));
-
-  // The chart list runs oldest first; keep finished weeks, newest first.
-  const weeks = [].concat(list.weeklychartlist?.chart ?? [])
-    .map((c) => ({ from: Number(c.from), to: Number(c.to) }))
-    .filter((w) => w.to * 1000 <= now && w.to > registered)
-    .reverse()
-    .map((w) => known.get(w.from) ?? w);
-
-  let budget = WEEKS_PER_RUN;
-  for (const week of weeks) {
-    if (week.albums) continue;
-    if (budget-- === 0) break;
-    try {
-      week.albums = await weekAlbums(env, week);
-    } catch {
-      break; // keep what this run already fetched; the next run retries
-    }
-  }
-
+  if (stored.some((w) => w.from !== week.from && w.from < week.to && w.to > week.from)) return;
+  const weeks = [...stored.filter((w) => w.from !== week.from), week].sort((a, b) => b.from - a.from);
   const value = JSON.stringify(weeks);
   if (value !== JSON.stringify(stored)) await env.SPOTIFY_HISTORY.put(WEEKS_KEY, value);
 }
 
-async function weekAlbums(env, week) {
-  const data = await lastfm(env, "user.getWeeklyAlbumChart", {
-    from: String(week.from),
-    to: String(week.to),
-  });
-  return [].concat(data.weeklyalbumchart?.album ?? []).slice(0, TOP_ALBUMS).map((a) => ({
-    name: a.name,
-    artist: a.artist?.["#text"] ?? "",
-    plays: Number(a.playcount),
-  }));
-}
-
-async function lastfm(env, method, params = {}) {
-  const url = new URL(LASTFM_API);
-  url.search = new URLSearchParams({
-    method,
-    user: env.LASTFM_USER,
-    api_key: env.LASTFM_API_KEY,
-    format: "json",
-    ...params,
-  });
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Last.fm ${method}: HTTP ${res.status}`);
-  const data = await res.json();
-  if (data.error) throw new Error(`Last.fm ${method}: ${data.message}`);
-  return data;
+// GET a ListenBrainz API path; null for 204 (stats not computed yet).
+async function listenbrainz(path) {
+  const res = await fetch(LISTENBRAINZ_API + path, { headers: { "User-Agent": USER_AGENT } });
+  if (!res.ok) throw new Error(`ListenBrainz ${path}: HTTP ${res.status}`);
+  return res.status === 204 ? null : res.json();
 }
 
 function weekId(week) {

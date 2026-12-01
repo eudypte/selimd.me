@@ -3,3 +3,7 @@ AGENTS.md
 CLAUDE.md
 .DS_Store
 .wrangler/
+
+# raw RateYourMusic exports (scripts/rym-reviews.mjs reads them from Downloads)
+*export*.txt
+*export*.csv

@@ -18,6 +18,7 @@ assert.deepEqual(assets.sort(), [
   "js/app.js?v=dev",
   "js/data.js?v=dev",
   "js/music.js?v=dev",
+  "js/reviews.js?v=dev",
 ]);
 
 // The workflow's stamp step, applied the same way.

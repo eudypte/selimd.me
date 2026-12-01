@@ -250,10 +250,25 @@ function showMusic({ text, active, head }) {
   const activeIndex = activeLink ? viewerLinks().indexOf(activeLink) : -1;
   const scrollTop = viewerEl.scrollTop;
   // The mood box's three lines get their own line height so its borders join.
-  viewerEl.innerHTML = linkifyContent(text).replace(
-    /╔[^\n]*\n║[^\n]*\n╚[^\n]*/,
-    (box) => `<span class="viewer-box">${box}</span>`,
-  );
+  viewerEl.innerHTML = linkifyContent(text)
+    .replace(/╔[^\n]*\n║[^\n]*\n╚[^\n]*/, (box) => `<span class="viewer-box">${box}</span>`)
+    // Review rows (music.js reviewRow): cover left, text right. The cover is a
+    // click target only; the title link is the one keyboard stop.
+    .replace(/\u0001([^\u0002]*)\u0002([^\u0002]*)\u0002(\w+)\u0002([^\u0003]*)\u0003/g, (m, cover, href, size, body) => {
+      const img = cover ? `<img src="${cover}" alt="" loading="lazy" onerror="this.remove()">` : "";
+      return (
+        `<span class="review-row review-row--${size}">` +
+        `<a class="review-cover" href="#/${href}" tabindex="-1" aria-hidden="true">${img}</a>` +
+        `<span class="review-text">${body}</span></span>`
+      );
+    })
+    // Pixel stars (music.js ratingLabel): one two-column cell per star.
+    .replace(/[\uE000-\uE002]+/g, (run) => {
+      const kinds = [...run].map((c) => ["full", "half", "empty"][c.charCodeAt(0) - 0xe000]);
+      const score = kinds.reduce((n, k) => n + { full: 1, half: 0.5, empty: 0 }[k], 0);
+      const cells = kinds.map((k) => `<span class="star star--${k}"></span>`).join("");
+      return `<span class="stars" role="img" aria-label="${score} out of 5 stars">${cells}</span>`;
+    });
   for (const path of active) {
     viewerEl.querySelector(`a[href="#/${path}"]`)?.setAttribute("aria-current", "page");
   }

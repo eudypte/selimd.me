@@ -1,21 +1,27 @@
-// music.txt pages: a "recent" tab (Last.fm recent scrobbles) and a "weekly"
-// tab (top albums per Last.fm week, one short page per year and per week).
+// music.txt pages: a "recent" tab (Last.fm recent scrobbles), a "weekly"
+// tab (top albums per Last.fm week, one short page per year and per week) and
+// a "reviews" tab (RateYourMusic reviews, from js/reviews.js).
 // Everything here is pure text formatting; app.js fetches the data and
 // renders the result. Every page state has its own address after the file:
 //   #/personal/music.txt                    recent
 //   #/personal/music.txt/weeks              newest year
 //   #/personal/music.txt/weeks/2025         one year, a line per week
 //   #/personal/music.txt/weeks/2025-11-16   one week, top 5
+//   #/personal/music.txt/reviews            every review, newest first
+//   #/personal/music.txt/reviews/<rym id>   one review
 // Loaded as a classic script before app.js; test/music.test.mjs runs it in a vm.
 
 const MUSIC_PATH = "personal/music.txt";
 const MUSIC_WEEKS_PATH = `${MUSIC_PATH}/weeks`;
+const MUSIC_REVIEWS_PATH = `${MUSIC_PATH}/reviews`;
 const MUSIC_WIDTH = 40;
 const MUSIC_RULE = "-".repeat(MUSIC_WIDTH);
 const SPOTIFY_PROFILE_URL = "https://open.spotify.com/user/goodgametr";
+const RYM_PROFILE_URL = "https://rateyourmusic.com/~eudypte";
 const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 
 function parseMusicTail(tail) {
+  if (tail[0] === "reviews") return { tab: "reviews", review: tail[1] || null };
   if (tail[0] !== "weeks") return { tab: "recent" };
   const arg = tail[1] || "";
   if (/^\d{4}$/.test(arg)) return { tab: "weekly", year: Number(arg) };
@@ -108,15 +114,93 @@ function musicYearStep(view, weeks, dir) {
   return next === undefined ? null : `${MUSIC_WEEKS_PATH}/${next}`;
 }
 
-// The tab row, on both tabs: "recent  weekly  check out my spotify↗" is 37
+// The tab row, on every tab: "recent  weekly  reviews  my spotify↗" is 36
 // columns.
 function formatTabs(tab) {
   return {
     text:
-      `[recent](${MUSIC_PATH})  [weekly](${MUSIC_WEEKS_PATH})  ` +
-      `[check out my spotify](${SPOTIFY_PROFILE_URL})\n${MUSIC_RULE}\n`,
-    active: [tab === "recent" ? MUSIC_PATH : MUSIC_WEEKS_PATH],
+      `[recent](${MUSIC_PATH})  [weekly](${MUSIC_WEEKS_PATH})  [reviews](${MUSIC_REVIEWS_PATH})  ` +
+      `[my spotify](${SPOTIFY_PROFILE_URL})\n${MUSIC_RULE}\n`,
+    active: [{ recent: MUSIC_PATH, weekly: MUSIC_WEEKS_PATH, reviews: MUSIC_REVIEWS_PATH }[tab]],
   };
+}
+
+// RYM rates 1-10, shown as five stars with halves. The IBM VGA font has no
+// star, so they are the private-use characters U+E000 (full), U+E001 (half)
+// and U+E002 (empty), which showMusic swaps for pixel stars two columns wide
+// (css .star). "" when unrated.
+function ratingLabel(rating) {
+  if (!Number.isInteger(rating) || rating < 1 || rating > 10) return "";
+  const full = Math.floor(rating / 2);
+  const half = rating % 2;
+  return "\uE000".repeat(full) + "\uE001".repeat(half) + "\uE002".repeat(5 - full - half);
+}
+
+// "2026-11-30" (the day the script first saw the review) as "NOV 30", with
+// the year added when it is not this year: "NOV 30 2025".
+function reviewDate(iso, now = new Date()) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso ?? "");
+  if (!m) return "";
+  const short = `${MONTHS[Number(m[2]) - 1]} ${m[3]}`;
+  return Number(m[1]) === now.getUTCFullYear() ? short : `${short} ${m[1]}`;
+}
+
+// One line at most: a longer title ends in "..." (the review page has it whole).
+function oneLine(str, room) {
+  return str.length > room ? str.slice(0, room - 3).trimEnd() + "..." : str;
+}
+
+// A review row, like a row of RYM's own ratings list: the cover, then the
+// text beside it. showMusic turns the markers into that layout:
+//   \u0001cover\u0002href\u0002size\u0002text\u0003
+// cover is "" when the script found none (an empty frame is shown).
+const COVER_COLS = { small: 7, big: 16 };
+
+function reviewRow(r, href, size, text) {
+  const cover = /^assets\/covers\/[\w-]+\.(jpg|png)$/.test(r.cover ?? "") ? r.cover : "";
+  return `\u0001${cover}\u0002${href}\u0002${size}\u0002${text}\u0003`;
+}
+
+const RYM_LINK = `[my rym](${RYM_PROFILE_URL})`;
+
+// The list: newest first, one row each (stars and date, artist, album and
+// year); the review itself is on the row's own page.
+function formatReviewList(reviews) {
+  if (!Array.isArray(reviews) || reviews.length === 0) return `No reviews yet.\n\n${RYM_LINK}`;
+  const room = MUSIC_WIDTH - COVER_COLS.small - 1;
+  const rows = reviews.map((r) => {
+    const href = `${MUSIC_REVIEWS_PATH}/${r.id}`;
+    const album = `${plain(r.title)}${r.year ? ` (${r.year})` : ""}`;
+    const top = [ratingLabel(r.rating) || "unrated", reviewDate(r.date)].filter(Boolean).join("  ");
+    return reviewRow(r, href, "small", `${top}\n${wrap(plain(r.artist), 0, room)}\n[${oneLine(album, room)}](${href})`);
+  });
+  return rows.join("") + RYM_LINK;
+}
+
+// One review in full: a big cover beside the title, the text below it, and
+// newer/older steps like a week page.
+function formatReview(reviews, id) {
+  const list = Array.isArray(reviews) ? reviews : [];
+  const i = list.findIndex((r) => r.id === id);
+  if (i < 0) return `No such review. [all reviews](${MUSIC_REVIEWS_PATH})`;
+  const r = list[i];
+  const newer = list[i - 1];
+  const older = list[i + 1];
+  const room = MUSIC_WIDTH - COVER_COLS.big - 1;
+  const head = [
+    wrap(plain(r.title).toUpperCase(), 0, room),
+    wrap(plain(r.artist), 0, room),
+    r.year,
+    ratingLabel(r.rating),
+    reviewDate(r.date),
+  ].filter(Boolean).join("\n");
+  const body = String(r.review ?? "").split("\n\n").map((p) => wrap(plain(p), 0)).join("\n\n");
+  return (
+    reviewRow(r, `${MUSIC_REVIEWS_PATH}/${r.id}`, "big", head) +
+    `${body}\n\n` +
+    `${newer ? `[< newer](${MUSIC_REVIEWS_PATH}/${newer.id})` : "< newer"}  ` +
+    `${older ? `[older >](${MUSIC_REVIEWS_PATH}/${older.id})` : "older >"}  [all reviews](${MUSIC_REVIEWS_PATH})`
+  );
 }
 
 function formatYearRow(years, current) {
@@ -239,6 +323,11 @@ function formatMusicPage(view, data) {
       (formatMoodBox(data.mood) || "\n") + formatRecent(data.tracks),
       tabs.active,
     );
+  }
+  if (view.tab === "reviews") {
+    const reviews = typeof REVIEWS === "undefined" ? [] : REVIEWS;
+    const body = view.review ? formatReview(reviews, view.review) : formatReviewList(reviews);
+    return page(tabs.text + "\n", body, tabs.active);
   }
   if (data.weeks === null) return page(tabs.text, "Loading...", tabs.active);
   if (!Array.isArray(data.weeks)) return page(tabs.text, MUSIC_LOAD_ERROR, tabs.active);

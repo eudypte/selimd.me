@@ -100,10 +100,10 @@ assert.equal(run("musicYearStep({ tab: 'recent' }, weeks, -1)"), null);
 
 // Whole pages: tabs and year row, with the open tab and year marked current.
 const page = run("formatMusicPage({ tab: 'weekly', week: '2025-12-28' }, { weeks })");
-assert.match(page.text, /^\[recent\]\(personal\/music\.txt\)  \[weekly\]\(personal\/music\.txt\/weeks\)  \[check out my spotify\]\(https:\/\/open\.spotify\.com\/user\/goodgametr\)\n-{40}\nYEARS  \[2026\]\([^)]+\)  \[2025\]\([^)]+\)\n\n/);
+assert.match(page.text, /^\[recent\]\(personal\/music\.txt\)  \[weekly\]\(personal\/music\.txt\/weeks\)  \[reviews\]\(personal\/music\.txt\/reviews\)  \[my spotify\]\(https:\/\/open\.spotify\.com\/user\/goodgametr\)\n-{40}\nYEARS  \[2026\]\([^)]+\)  \[2025\]\([^)]+\)\n\n/);
 assert.deepEqual([...page.active], ["personal/music.txt/weeks", "personal/music.txt/weeks/2025"]);
-assert.equal(page.head, 5, "recent, weekly, spotify, 2026, 2025 come before the body");
-assert.equal(run("formatMusicPage({ tab: 'recent' }, { tracks: [] }).head"), 3);
+assert.equal(page.head, 6, "recent, weekly, reviews, spotify, 2026, 2025 come before the body");
+assert.equal(run("formatMusicPage({ tab: 'recent' }, { tracks: [] }).head"), 4);
 // spotify is external, so it is never the current tab.
 assert.deepEqual([...run("formatMusicPage({ tab: 'recent' }, { tracks: [] }).active")], ["personal/music.txt"]);
 
@@ -157,5 +157,63 @@ assert.match(recent, /^- \[Song \(Live\)\]\(https:\/\/www\.last\.fm\/music\/A\/_
 assert.match(recent, /- x\)\(javascript:alert\(1\)\n    B · 5m ago$/);
 assert.doesNotMatch(recent, /\]\(javascript/);
 assert.equal(run("formatRecent([])").startsWith("No listening history yet."), true);
+
+// Reviews tab: the tab row stays inside 40 columns (36 visible).
+const tabRow = run("formatTabs('reviews')");
+assert.equal(tabRow.text.split("\n")[0].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").length + 1, 36, "plus the ↗ mark");
+assert.deepEqual([...tabRow.active], ["personal/music.txt/reviews"]);
+assert.deepEqual({ ...run("parseMusicTail(['reviews'])") }, { tab: "reviews", review: null });
+assert.deepEqual({ ...run("parseMusicTail(['reviews', '81644'])") }, { tab: "reviews", review: "81644" });
+
+// Stars: RYM's 1-10 as five pixel-star markers (full, half, empty).
+const [F, H, E] = ["", "", ""];
+assert.equal(run("ratingLabel(9)"), F.repeat(4) + H);
+assert.equal(run("ratingLabel(10)"), F.repeat(5));
+assert.equal(run("ratingLabel(1)"), H + E.repeat(4));
+assert.equal(run("ratingLabel(6)"), F.repeat(3) + E.repeat(2));
+assert.equal(run("ratingLabel(null)"), "");
+assert.equal(run("ratingLabel(11)"), "");
+
+// Short dates: the year only when it is not this year.
+const now = "new Date(Date.UTC(2026, 10, 30))";
+assert.equal(run(`reviewDate('2026-11-30', ${now})`), "NOV 30");
+assert.equal(run(`reviewDate('2025-01-05', ${now})`), "JAN 05 2025");
+assert.equal(run(`reviewDate('', ${now})`), "");
+
+// The list: one row per review, newest first, ending in the RYM profile link.
+const thisYear = new Date().getUTCFullYear();
+m.REVIEWS = [
+  { id: "2", artist: "Band [x]", title: "A Title Far Too Long To Fit On A Single Row", year: 2000, rating: 9, review: "One.\n\nTwo.", date: `${thisYear}-11-30`, cover: "assets/covers/2.jpg" },
+  { id: "1", artist: "Solo", title: "Old", year: null, rating: null, review: "Fine.", date: "2020-03-04", cover: "javascript:alert(1)" },
+];
+const list = run("formatMusicPage({ tab: 'reviews', review: null }, {})");
+assert.equal(list.head, 4, "the tab row comes before the body");
+const body = list.text.split(`${"-".repeat(40)}\n\n`)[1];
+assert.equal(
+  body,
+  `\u0001assets/covers/2.jpg\u0002personal/music.txt/reviews/2\u0002small\u0002${F.repeat(4) + H}  NOV 30\nBand (x)\n` +
+    "[A Title Far Too Long To Fit O...](personal/music.txt/reviews/2)\u0003" +
+    "\u0001\u0002personal/music.txt/reviews/1\u0002small\u0002unrated  MAR 04 2020\nSolo\n[Old](personal/music.txt/reviews/1)\u0003" +
+    "[my rym](https://rateyourmusic.com/~eudypte)",
+  "a cover outside assets/covers is dropped; a long title is cut to one line",
+);
+m.REVIEWS = [];
+assert.match(run("formatMusicPage({ tab: 'reviews', review: null }, {})").text, /\n\nNo reviews yet\.\n\n\[my rym\]\(https:\/\/rateyourmusic\.com\/~eudypte\)$/);
+
+// One review: big cover beside the head, paragraphs, newer/older steps.
+m.REVIEWS = [
+  { id: "3", artist: "C", title: "Newest", year: 2001, rating: 8, review: "x", date: `${thisYear}-11-30`, cover: null },
+  { id: "2", artist: "B", title: "Middle", year: 2000, rating: 5, review: "First para.\n\nSecond para.", date: `${thisYear}-01-02`, cover: "assets/covers/2.jpg" },
+  { id: "1", artist: "A", title: "Oldest", year: null, rating: null, review: "y", date: "2020-03-04", cover: null },
+];
+assert.equal(
+  run("formatMusicPage({ tab: 'reviews', review: '2' }, {})").text.split(`${"-".repeat(40)}\n\n`)[1],
+  `\u0001assets/covers/2.jpg\u0002personal/music.txt/reviews/2\u0002big\u0002MIDDLE\nB\n2000\n${F.repeat(2) + H + E.repeat(2)}\nJAN 02\u0003` +
+    "First para.\n\nSecond para.\n\n" +
+    "[< newer](personal/music.txt/reviews/3)  [older >](personal/music.txt/reviews/1)  [all reviews](personal/music.txt/reviews)",
+);
+assert.match(run("formatReview(REVIEWS, '3')"), /\n< newer  \[older >\]/);
+assert.match(run("formatReview(REVIEWS, '1')"), /\[< newer\]\(personal\/music\.txt\/reviews\/2\)  older >  /);
+assert.equal(run("formatReview(REVIEWS, 'nope')"), "No such review. [all reviews](personal/music.txt/reviews)");
 
 console.log("ok - music.txt pages, addresses and year/week navigation");

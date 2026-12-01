@@ -335,6 +335,55 @@ body.viewer-mode .file-list li.selected .size {
   line-height: 1;
   vertical-align: top;
 }
+/* music.txt reviews: RYM-style rows, the album cover beside the text. The
+   cover column is counted in characters so the text keeps its 40-column grid. */
+.review-row {
+  display: grid;
+  grid-template-columns: 7ch minmax(0, 1fr);
+  column-gap: 1ch;
+  align-items: start;
+  padding-bottom: 0.4em;
+  margin-bottom: 0.4em;
+  border-bottom: 1px solid var(--theme-inactive-selected-bg);
+}
+.review-row--big {
+  grid-template-columns: 16ch minmax(0, 1fr);
+}
+/* Ratings as pixel stars: the font has no star, so each star is a 16x16
+   cell (two columns) masked to a 13x12 pixel star in the text color. Empty and
+   the right half of a half star are dimmed, like RYM's grey stars. */
+.stars {
+  white-space: nowrap;
+  filter: drop-shadow(0 0 0.15em currentColor);
+}
+.star {
+  --star-dim: color-mix(in srgb, currentColor 30%, transparent);
+  display: inline-block;
+  width: 2ch;
+  height: 1em;
+  vertical-align: -0.25em;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect x=%227%22 y=%222%22 width=%221%22 height=%221%22/%3E%3Crect x=%227%22 y=%223%22 width=%221%22 height=%221%22/%3E%3Crect x=%226%22 y=%224%22 width=%223%22 height=%221%22/%3E%3Crect x=%226%22 y=%225%22 width=%223%22 height=%221%22/%3E%3Crect x=%221%22 y=%226%22 width=%2213%22 height=%221%22/%3E%3Crect x=%222%22 y=%227%22 width=%2211%22 height=%221%22/%3E%3Crect x=%223%22 y=%228%22 width=%229%22 height=%221%22/%3E%3Crect x=%224%22 y=%229%22 width=%227%22 height=%221%22/%3E%3Crect x=%224%22 y=%2210%22 width=%227%22 height=%221%22/%3E%3Crect x=%223%22 y=%2211%22 width=%224%22 height=%221%22/%3E%3Crect x=%228%22 y=%2211%22 width=%224%22 height=%221%22/%3E%3Crect x=%223%22 y=%2212%22 width=%223%22 height=%221%22/%3E%3Crect x=%229%22 y=%2212%22 width=%223%22 height=%221%22/%3E%3Crect x=%222%22 y=%2213%22 width=%222%22 height=%221%22/%3E%3Crect x=%2211%22 y=%2213%22 width=%222%22 height=%221%22/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+.star--empty {
+  background: var(--star-dim);
+}
+.star--half {
+  background: linear-gradient(90deg, currentColor 50%, var(--star-dim) 50%);
+}
+.review-cover {
+  display: block;
+  aspect-ratio: 1;
+  margin-top: 0.2em;
+  border: 1px solid var(--theme-accent);
+  background: var(--theme-inactive-selected-bg);
+}
+.review-cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
 /* the open tab or year on music.txt, in the pane-title colors */
 /* It looks the same however it was reached (load, click, a second click,
    hover, focus), so hover and focus must not repaint it. */
